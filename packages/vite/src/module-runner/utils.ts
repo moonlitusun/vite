@@ -4,8 +4,13 @@ import { isWindows } from '../shared/utils'
 const textDecoder = new TextDecoder()
 
 export const decodeBase64: (base64: string) => string = (() => {
-  if (typeof Buffer === 'function' && typeof Buffer.from === 'function') {
-    return (base64: string) => Buffer.from(base64, 'base64').toString('utf-8')
+  // Capture the binding at module load: realms may legitimately delete
+  // `globalThis.Buffer` afterwards (e.g. browser-parity tests), and this
+  // decoder runs lazily while preparing stack traces
+  const capturedBuffer = typeof Buffer === 'function' ? Buffer : undefined
+  if (capturedBuffer && typeof capturedBuffer.from === 'function') {
+    return (base64: string) =>
+      capturedBuffer.from(base64, 'base64').toString('utf-8')
   }
 
   return (base64: string) =>
@@ -37,6 +42,7 @@ function encodePathChars(filepath: string) {
 
 export const posixDirname: (path: string) => string = pathe.dirname
 export const posixResolve: (...paths: string[]) => string = pathe.resolve
+export const posixJoin: (...paths: string[]) => string = pathe.join
 
 export function posixPathToFileHref(posixPath: string): string {
   let resolved = posixResolve(posixPath)
@@ -45,7 +51,7 @@ export function posixPathToFileHref(posixPath: string): string {
   if (
     (filePathLast === CHAR_FORWARD_SLASH ||
       (isWindows && filePathLast === CHAR_BACKWARD_SLASH)) &&
-    resolved[resolved.length - 1] !== '/'
+    resolved.at(-1) !== '/'
   )
     resolved += '/'
 

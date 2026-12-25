@@ -1,6 +1,128 @@
 import path from 'node:path'
 import { describe, expect, test } from 'vitest'
-import { transformWithOxc } from '../../plugins/oxc'
+import { PartialEnvironment } from '../../baseEnvironment'
+import { resolveConfig } from '../../config'
+import {
+  oxcPlugin,
+  resolveNativeTransformPluginOptions,
+  transformWithOxc,
+} from '../../plugins/oxc'
+
+describe('oxcPlugin', () => {
+  test('lowers standard decorators and auto-accessors by default', async () => {
+    const config = await resolveConfig({ configFile: false }, 'serve')
+    const plugin = oxcPlugin(config)
+    const environment = new PartialEnvironment('client', config)
+    const transform = plugin.transform as any
+    const result = await transform.call(
+      { environment },
+      `
+        function decorate() {}
+        export class Example {
+          @decorate method() {}
+          accessor value = 1
+        }
+      `,
+      path.resolve(
+        import.meta.dirname,
+        './fixtures/oxc-tsconfigs/empty/bar.ts',
+      ),
+    )
+
+    expect(result.code).not.toContain('@decorate')
+    expect(result.code).not.toContain('accessor value')
+  })
+
+  test('uses legacy decorators when tsconfig enables experimentalDecorators', async () => {
+    const config = await resolveConfig({ configFile: false }, 'serve')
+    const plugin = oxcPlugin(config)
+    const environment = new PartialEnvironment('client', config)
+    const transform = plugin.transform as any
+    const result = await transform.call(
+      { environment },
+      `
+        function decorate() {}
+        export class Example {
+          method(@decorate value: string) { return value }
+        }
+      `,
+      path.resolve(
+        import.meta.dirname,
+        './fixtures/oxc-tsconfigs/decorator-metadata/bar.ts',
+      ),
+    )
+
+    expect(result.code).toContain('_decorateParam(0, decorate)')
+  })
+
+  test('preserves the language of modules with extensions in queries', async () => {
+    const config = await resolveConfig(
+      {
+        configFile: false,
+        oxc: { jsxRefreshInclude: /\.tsx$/ },
+      },
+      'serve',
+    )
+    const plugin = oxcPlugin(config)
+    const environment = new PartialEnvironment('client', config)
+    const transform = plugin.transform as any
+    const result = await transform.call(
+      { environment },
+      'const value: string = "hello"',
+      '/project/App.vue?vue&type=script&setup=true&lang.tsx',
+    )
+
+    expect(result.code).toMatchInlineSnapshot(`
+      "const value = "hello";
+      "
+    `)
+  })
+
+  test('imports dev helpers for files without import or export', async () => {
+    const config = await resolveConfig(
+      { configFile: false, oxc: { target: 'es2021' } },
+      'serve',
+    )
+    const plugin = oxcPlugin(config)
+    const environment = {
+      mode: 'dev',
+      config: config.environments.client,
+    }
+    const transform = plugin.transform as any
+    const result = await transform.call(
+      { environment },
+      'class Counter { #value = 1 }',
+      '/project/counter.ts',
+    )
+
+    expect(result.code).toMatch(
+      /^import .* from "@oxc-project\/runtime\/helpers\//m,
+    )
+  })
+})
+
+describe('resolveNativeTransformPluginOptions', () => {
+  for (const { command, sourcemap, expected } of [
+    { command: 'build', sourcemap: false, expected: false },
+    { command: 'build', sourcemap: true, expected: true },
+    { command: 'build', sourcemap: 'hidden', expected: true },
+    { command: 'serve', sourcemap: false, expected: true },
+  ] as const) {
+    test(`native plugin gets sourcemap ${expected} for ${command} with build.sourcemap ${sourcemap}`, async () => {
+      const config = await resolveConfig(
+        {
+          configFile: false,
+          build: { sourcemap },
+          experimental: { bundledDev: true },
+        },
+        command,
+      )
+      const environment = new PartialEnvironment('client', config)
+      const options = resolveNativeTransformPluginOptions(environment.config)
+      expect(options.transformOptions?.sourcemap).toBe(expected)
+    })
+  }
+})
 
 describe('transformWithOxc', () => {
   test('correctly overrides TS configuration and applies automatic transform', async () => {
@@ -152,5 +274,38 @@ describe('transformWithOxc', () => {
       ),
     )
     expect(result?.code).toContain('_decorateMetadata("design:type"')
+  })
+
+  test('uses the configured tsconfig instead of automatic discovery', async () => {
+    const code = `
+      class Foo {
+        bar = 'bar'
+      }
+    `
+    const fixtures = path.resolve(
+      import.meta.dirname,
+      './fixtures/oxc-tsconfigs',
+    )
+    const explicitTsconfig = path.resolve(
+      fixtures,
+      'use-define-false/tsconfig.json',
+    )
+    const config = await resolveConfig(
+      { root: fixtures, tsconfig: explicitTsconfig, configFile: false },
+      'serve',
+    )
+    const expected = await transformWithOxc(
+      code,
+      path.resolve(fixtures, 'use-define-false/bar.ts'),
+      { target: 'esnext' },
+    )
+    const actual = await transformWithOxc(
+      code,
+      path.resolve(fixtures, 'use-define-true/bar.ts'),
+      { target: 'esnext' },
+      undefined,
+      config,
+    )
+    expect(actual.code).toBe(expected.code)
   })
 })

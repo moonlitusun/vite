@@ -4,10 +4,10 @@ import type {
   TerserMinifyOptions,
   TerserMinifyOutput,
 } from '#types/internal/terserOptions'
-import type { Plugin } from '../plugin'
 import type { ResolvedConfig } from '..'
-import { _dirname, generateCodeFrame } from '../utils'
 import { nodeResolveWithVite } from '../nodeResolve'
+import type { Plugin } from '../plugin'
+import { _dirname, generateCodeFrame } from '../utils'
 
 export interface TerserOptions extends TerserMinifyOptions {
   /**
@@ -77,19 +77,24 @@ export function terserPlugin(config: ResolvedConfig): Plugin {
     name: 'vite:terser',
 
     applyToEnvironment(environment) {
-      // We also need the plugin even if minify isn't 'terser' as we force
-      // terser in plugin-legacy
-      return !!environment.config.build.minify
+      const { minify } = environment.config.build
+      // We also need the plugin when minify isn't 'terser' for plugin-legacy
+      // configurations that still require Terser for legacy chunk minification.
+      return (
+        minify === 'terser' ||
+        (!!minify && !!environment.config.isOutputOptionsForLegacyChunks)
+      )
     },
 
     async renderChunk(code, chunk, outputOptions) {
-      // This plugin is included for any non-false value of config.build.minify,
-      // so that normal chunks can use the preferred minifier, and legacy chunks
-      // can use terser.
-      if (
-        config.build.minify !== 'terser' &&
-        !this.environment.config.isOutputOptionsForLegacyChunks?.(outputOptions)
-      ) {
+      const minify = this.environment.config.build.minify
+      const usesOxcMinifier =
+        (minify === true || minify === 'oxc') && outputOptions.minify !== false
+      const minifyLegacyWithTerser =
+        this.environment.config.isOutputOptionsForLegacyChunks?.(
+          outputOptions,
+        ) && !usesOxcMinifier
+      if (minify !== 'terser' && !minifyLegacyWithTerser) {
         return null
       }
 

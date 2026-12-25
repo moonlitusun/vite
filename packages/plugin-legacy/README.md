@@ -27,11 +27,11 @@ export default {
 }
 ```
 
-Terser must be installed because plugin-legacy uses Terser for minification.
-
-```sh
-npm add -D terser
-```
+> Terser must be installed for minification when using Vite versions older than 8.1.4 or when [`build.minify`](https://vite.dev/config/build-options#build-minify) is explicitly set to `terser`.
+>
+> ```sh
+> npm add -D terser
+> ```
 
 ## Options
 
@@ -108,9 +108,7 @@ npm add -D terser
   export default {
     plugins: [
       legacy({
-        modernPolyfills: [
-          /* ... */
-        ],
+        modernPolyfills: [/* ... */],
         renderLegacyChunks: false,
       }),
     ],
@@ -182,9 +180,9 @@ import { cspHashes } from '@vitejs/plugin-legacy'
 The current values are:
 
 - `sha256-MS6/3FCg4WjP9gwgaBGwLpRCY6fZBgwmhVCdrPrNf3E=`
-- `sha256-tQjf8gvb2ROOMapIxFvFAYBeUJ0v1HCbOcSmDNXGtDo=`
+- `sha256-ysgIWujJSAmVE1S/N4MvuUaAtGJOkl+6NrwPiJwp14c=`
 - `sha256-w36slEqa9euNKxfvkw+LLGsDIr++3rsZXpZxtmRh8Aw=`
-- `sha256-+5XkZFazzJo8n0iOP4ti/cLCMUudTf//Mzkb7xNPXIc=`
+- `sha256-M/3wybT29f2G1XYM8ok1VK5HWnTOQpc/0/pEuNNRnCA=`
 
 <!--
 Run `node --input-type=module -e "import {cspHashes} from '@vitejs/plugin-legacy'; console.log(cspHashes.map(h => 'sha256-'+h))"` to retrieve the value.

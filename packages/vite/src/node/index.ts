@@ -125,6 +125,8 @@ export type {
   EnvironmentOptions,
   DevEnvironmentOptions,
   ResolvedDevEnvironmentOptions,
+  ResolvedDevToolsConfig,
+  ResolvedEnvironmentOptions,
 } from './config'
 export type { HtmlAssetSource } from './assetSource'
 export type {
@@ -146,6 +148,7 @@ export type {
   ResolvedServerUrls,
   HttpServer,
 } from './server'
+export type { ServerWatchOptions } from './watch'
 export type {
   ViteBuilder,
   BuildAppHook,
@@ -200,6 +203,7 @@ export type {
   CSSModulesOptions,
   PreprocessCSSResult,
   ResolvedCSSOptions,
+  PostcssUserConfig,
   SassPreprocessorOptions,
   LessPreprocessorOptions,
   StylusPreprocessorOptions,

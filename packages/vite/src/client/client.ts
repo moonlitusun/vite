@@ -1,17 +1,14 @@
-import { nanoid } from 'nanoid/non-secure'
-import type {
-  DevRuntime as DevRuntimeType,
-  Messenger,
-} from 'rolldown/experimental/runtime-types'
 import type { ErrorPayload, HotPayload } from '#types/hmrPayload'
 import type { ViteHotContext } from '#types/hot'
+import type { BundledDevHMRClient } from '../shared/bundledDevHmr'
+import { setupForwardConsoleHandler } from '../shared/forwardConsole'
 import { HMRClient, HMRContext } from '../shared/hmr'
+import { createHMRHandler } from '../shared/hmrHandler'
 import {
   createWebSocketModuleRunnerTransport,
   normalizeModuleRunnerTransport,
 } from '../shared/moduleRunnerTransport'
-import { createHMRHandler } from '../shared/hmrHandler'
-import { setupForwardConsoleHandler } from '../shared/forwardConsole'
+import { moduleUrlToBrowserUrl } from '../shared/utils'
 import { ErrorOverlay, cspNonce, overlayId } from './overlay'
 // @ts-expect-error internal virtual module
 import '@vite/env'
@@ -28,7 +25,6 @@ declare const __HMR_TIMEOUT__: number
 declare const __HMR_ENABLE_OVERLAY__: boolean
 declare const __WS_TOKEN__: string
 declare const __SERVER_FORWARD_CONSOLE__: any
-declare const __BUNDLED_DEV__: boolean
 
 console.debug('[vite] connecting...')
 
@@ -43,13 +39,12 @@ const socketHost = `${__HMR_HOSTNAME__ || importMetaUrl.hostname}:${
   hmrPort || importMetaUrl.port
 }${__HMR_BASE__}`
 const directSocketHost = __HMR_DIRECT_TARGET__
-const base = __BASE__ || '/'
+export const base = __BASE__ || '/'
 const hmrTimeout = __HMR_TIMEOUT__
 const wsToken = __WS_TOKEN__
-const isBundleMode = __BUNDLED_DEV__
 const forwardConsole = __SERVER_FORWARD_CONSOLE__
 
-const transport = normalizeModuleRunnerTransport(
+export const transport = normalizeModuleRunnerTransport(
   (() => {
     let wsTransport = createWebSocketModuleRunnerTransport({
       createConnection: () =>
@@ -122,13 +117,21 @@ if (typeof window !== 'undefined') {
   })
 }
 
+const directQueryRE = /(^\?|&)(?:direct(?:=[^&]*)?(?:&|$))+/g
+const trailingSeparatorRE = /^\?$|&$/
+
+function removeDirectQuery(search: string): string {
+  // Keep bare query flags such as lang.scss intact.
+  return search.replace(directQueryRE, '$1').replace(trailingSeparatorRE, '')
+}
+
 function cleanUrl(pathname: string): string {
   const url = new URL(pathname, 'http://vite.dev')
-  url.searchParams.delete('direct')
-  return url.pathname + url.search
+  return url.pathname + removeDirectQuery(url.search)
 }
 
 let isFirstUpdate = true
+let buildErrorShown = false
 const outdatedLinkTags = new WeakSet<HTMLLinkElement>()
 
 const debounceReload = (time: number) => {
@@ -143,7 +146,7 @@ const debounceReload = (time: number) => {
     }, time)
   }
 }
-const pageReload = debounceReload(20)
+export const pageReload = debounceReload(20)
 
 const hmrClient = new HMRClient(
   {
@@ -151,79 +154,83 @@ const hmrClient = new HMRClient(
     debug: (...msg) => console.debug('[vite]', ...msg),
   },
   transport,
-  isBundleMode
-    ? async function importUpdatedModule({
-        url,
-        acceptedPath,
-        isWithinCircularImport,
-      }) {
-        const importPromise = import(base + url!).then(() =>
-          // @ts-expect-error globalThis.__rolldown_runtime__
-          globalThis.__rolldown_runtime__.loadExports(acceptedPath),
+  async function importUpdatedModule({
+    acceptedPath,
+    timestamp,
+    explicitImportRequired,
+    isWithinCircularImport,
+  }) {
+    const [acceptedPathWithoutQuery, query] = acceptedPath.split(`?`)
+    const moduleUrl = `${acceptedPathWithoutQuery}?${explicitImportRequired ? 'import&' : ''}t=${timestamp}${
+      query ? `&${query}` : ''
+    }`
+    const browserUrl = moduleUrlToBrowserUrl(moduleUrl, base)
+    const importPromise = import(/* @vite-ignore */ browserUrl)
+    if (isWithinCircularImport) {
+      importPromise.catch(() => {
+        console.info(
+          `[hmr] ${acceptedPath} failed to apply HMR as it's within a circular import. Reloading page to reset the execution order. ` +
+            `To debug and break the circular import, you can run \`vite --debug hmr\` to log the circular dependency path if a file change triggered it.`,
         )
-        if (isWithinCircularImport) {
-          importPromise.catch(() => {
-            console.info(
-              `[hmr] ${acceptedPath} failed to apply HMR as it's within a circular import. Reloading page to reset the execution order. ` +
-                `To debug and break the circular import, you can run \`vite --debug hmr\` to log the circular dependency path if a file change triggered it.`,
-            )
-            pageReload()
-          })
-        }
-        return await importPromise
-      }
-    : async function importUpdatedModule({
-        acceptedPath,
-        timestamp,
-        explicitImportRequired,
-        isWithinCircularImport,
-      }) {
-        const [acceptedPathWithoutQuery, query] = acceptedPath.split(`?`)
-        const importPromise = import(
-          /* @vite-ignore */
-          base +
-            acceptedPathWithoutQuery.slice(1) +
-            `?${explicitImportRequired ? 'import&' : ''}t=${timestamp}${
-              query ? `&${query}` : ''
-            }`
-        )
-        if (isWithinCircularImport) {
-          importPromise.catch(() => {
-            console.info(
-              `[hmr] ${acceptedPath} failed to apply HMR as it's within a circular import. Reloading page to reset the execution order. ` +
-                `To debug and break the circular import, you can run \`vite --debug hmr\` to log the circular dependency path if a file change triggered it.`,
-            )
-            pageReload()
-          })
-        }
-        return await importPromise
-      },
+        pageReload()
+      })
+    }
+    return await importPromise
+  },
 )
+// set by the full-bundle-mode entry (`bundledDevClient.ts`); the `import type` above keeps
+// `BundledDevHMRClient` compile-time only, so `client.mjs` bundles no bundled-dev code
+let bundledDevClient: BundledDevHMRClient | undefined
+export function registerBundledDevClient(client: BundledDevHMRClient): void {
+  bundledDevClient = client
+}
 transport.connect!(createHMRHandler(handleMessage))
 
 setupForwardConsoleHandler(transport, forwardConsole)
 
+// if this is the first update and there's already an error overlay, it means the
+// page opened with existing server compile error and the whole module script failed
+// to load (since one of the nested imports is 500). in this case a normal update
+// won't work and a full reload is needed.
+export function clearOverlayOrReloadOnFirstUpdate(): 'reload' | 'continue' {
+  if (hasDocument) {
+    if (isFirstUpdate && hasErrorOverlay()) {
+      location.reload()
+      return 'reload'
+    }
+    if (enableOverlay) {
+      clearErrorOverlay()
+    }
+    buildErrorShown = false
+    isFirstUpdate = false
+  }
+  return 'continue'
+}
+
 async function handleMessage(payload: HotPayload) {
+  const activeHmrClient = bundledDevClient ?? hmrClient
   switch (payload.type) {
     case 'connected':
       console.debug(`[vite] connected.`)
       break
+    case 'bundled-dev-update':
+      bundledDevClient!.handlePush(payload)
+      break
+    case 'bundled-dev-state':
+      bundledDevClient!.handleState(payload)
+      if (payload.err) {
+        await handleMessage({ type: 'error', err: payload.err })
+        buildErrorShown = true
+      } else if (buildErrorShown) {
+        // the build that fixed the error can send no update to this page
+        buildErrorShown = false
+        if (hasDocument && enableOverlay) clearErrorOverlay()
+      }
+      break
     case 'update':
-      await hmrClient.notifyListeners('vite:beforeUpdate', payload)
-      if (hasDocument) {
-        // if this is the first update and there's already an error overlay, it
-        // means the page opened with existing server compile error and the whole
-        // module script failed to load (since one of the nested imports is 500).
-        // in this case a normal update won't work and a full reload is needed.
-        if (isFirstUpdate && hasErrorOverlay()) {
-          location.reload()
-          return
-        } else {
-          if (enableOverlay) {
-            clearErrorOverlay()
-          }
-          isFirstUpdate = false
-        }
+      await activeHmrClient.notifyListeners('vite:beforeUpdate', payload)
+      if (clearOverlayOrReloadOnFirstUpdate() === 'reload') {
+        return
       }
       await Promise.all(
         payload.updates.map(async (update): Promise<void> => {
@@ -249,9 +256,8 @@ async function handleMessage(payload: HotPayload) {
             return
           }
 
-          const newPath = `${base}${searchUrl.slice(1)}${
-            searchUrl.includes('?') ? '&' : '?'
-          }t=${timestamp}`
+          const moduleUrl = `${searchUrl}${searchUrl.includes('?') ? '&' : '?'}t=${timestamp}`
+          const browserUrl = moduleUrlToBrowserUrl(moduleUrl, base)
 
           // rather than swapping the href on the existing tag, we will
           // create a new link tag. Once the new stylesheet has loaded we
@@ -260,7 +266,7 @@ async function handleMessage(payload: HotPayload) {
           // directly, as the new stylesheet has not yet been loaded.
           return new Promise((resolve) => {
             const newLinkTag = el.cloneNode() as HTMLLinkElement
-            newLinkTag.href = new URL(newPath, el.href).href
+            newLinkTag.href = new URL(browserUrl, el.href).href
             const removeOldEl = () => {
               el.remove()
               console.debug(`[vite] css hot updated: ${searchUrl}`)
@@ -273,10 +279,10 @@ async function handleMessage(payload: HotPayload) {
           })
         }),
       )
-      await hmrClient.notifyListeners('vite:afterUpdate', payload)
+      await activeHmrClient.notifyListeners('vite:afterUpdate', payload)
       break
     case 'custom': {
-      await hmrClient.notifyListeners(payload.event, payload.data)
+      await activeHmrClient.notifyListeners(payload.event, payload.data)
       if (payload.event === 'vite:ws:disconnect') {
         if (hasDocument && !willUnload) {
           console.log(`[vite] server connection lost. Polling for restart...`)
@@ -290,7 +296,14 @@ async function handleMessage(payload: HotPayload) {
       break
     }
     case 'full-reload':
-      await hmrClient.notifyListeners('vite:beforeFullReload', payload)
+      if (
+        payload.ifFallback &&
+        bundledDevClient &&
+        !bundledDevClient.isFallbackPage()
+      ) {
+        break
+      }
+      await activeHmrClient.notifyListeners('vite:beforeFullReload', payload)
       if (hasDocument) {
         if (payload.path && payload.path.endsWith('.html')) {
           // if html file is edited, only reload the page if the browser is
@@ -311,11 +324,12 @@ async function handleMessage(payload: HotPayload) {
       }
       break
     case 'prune':
-      await hmrClient.notifyListeners('vite:beforePrune', payload)
-      await hmrClient.prunePaths(payload.paths)
+      await activeHmrClient.notifyListeners('vite:beforePrune', payload)
+      await activeHmrClient.prunePaths(payload.paths)
       break
     case 'error': {
-      await hmrClient.notifyListeners('vite:error', payload)
+      bundledDevClient?.recordError()
+      await activeHmrClient.notifyListeners('vite:error', payload)
       if (hasDocument) {
         const err = payload.err
         if (enableOverlay) {
@@ -358,7 +372,7 @@ function hasErrorOverlay() {
 }
 
 function waitForSuccessfulPing(socketUrl: string) {
-  if (typeof SharedWorker === 'undefined') {
+  const useMainThreadFallback = () => {
     const visibilityManager: VisibilityManager = {
       currentState: document.visibilityState,
       listeners: new Set(),
@@ -371,6 +385,10 @@ function waitForSuccessfulPing(socketUrl: string) {
     }
     document.addEventListener('visibilitychange', onVisibilityChange)
     return waitForSuccessfulPingInternal(socketUrl, visibilityManager)
+  }
+
+  if (typeof SharedWorker === 'undefined') {
+    return useMainThreadFallback()
   }
 
   // needs to be inlined to
@@ -386,7 +404,18 @@ function waitForSuccessfulPing(socketUrl: string) {
     { type: 'application/javascript' },
   )
   const objURL = URL.createObjectURL(blob)
-  const sharedWorker = new SharedWorker(objURL)
+
+  let sharedWorker: SharedWorker
+  try {
+    sharedWorker = new SharedWorker(objURL)
+  } catch (error) {
+    URL.revokeObjectURL(objURL)
+    // Trusted Types enforcement rejects string worker URLs.
+    if (error instanceof TypeError) {
+      return useMainThreadFallback()
+    }
+    throw error
+  }
   return new Promise<void>((resolve, reject) => {
     const onVisibilityChange = () => {
       sharedWorker.port.postMessage({ visibility: document.visibilityState })
@@ -577,7 +606,9 @@ export function updateStyle(id: string, content: string): void {
       lastInsertedStyle.insertAdjacentElement('afterend', style)
     }
     lastInsertedStyle = style
-  } else {
+  } else if (style.textContent !== content) {
+    // skip identical css, e.g. in a server rendered style: rewriting it still
+    // replaces the stylesheet, which can re-create the font faces it declares
     style.textContent = content
   }
   sheetsMap.set(id, style)
@@ -600,8 +631,8 @@ export function removeStyle(id: string): void {
   }
 }
 
-export function createHotContext(ownerPath: string): ViteHotContext {
-  return new HMRContext(hmrClient, ownerPath)
+export function createHotContext(moduleUrl: string): ViteHotContext {
+  return new HMRContext(hmrClient, moduleUrl)
 }
 
 /**
@@ -623,51 +654,3 @@ export function injectQuery(url: string, queryToInject: string): string {
 }
 
 export { ErrorOverlay }
-
-declare const DevRuntime: typeof DevRuntimeType
-
-if (isBundleMode && typeof DevRuntime !== 'undefined') {
-  class ViteDevRuntime extends DevRuntime {
-    override createModuleHotContext(moduleId: string) {
-      const ctx = createHotContext(moduleId)
-      // @ts-expect-error TODO: support CSS properly
-      ctx._internal = { updateStyle, removeStyle }
-      return ctx
-    }
-
-    override applyUpdates(_boundaries: [string, string][]): void {
-      // noop, handled in the HMR client
-    }
-  }
-
-  const clientId = nanoid()
-
-  // notify client id
-  transport.send({
-    type: 'custom',
-    event: 'vite:module-loaded',
-    data: { modules: [], clientId },
-  })
-
-  const wrappedSocket: Messenger = {
-    send(message) {
-      switch (message.type) {
-        case 'hmr:module-registered': {
-          transport.send({
-            type: 'custom',
-            event: 'vite:module-loaded',
-            // clone array as the runtime reuses the array instance
-            data: { modules: message.modules.slice(), clientId },
-          })
-          break
-        }
-        default:
-          throw new Error(`Unknown message type: ${JSON.stringify(message)}`)
-      }
-    },
-  }
-  ;(globalThis as any).__rolldown_runtime__ ??= new ViteDevRuntime(
-    wrappedSocket,
-    clientId,
-  )
-}

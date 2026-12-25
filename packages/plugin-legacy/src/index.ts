@@ -1,9 +1,15 @@
-import path from 'node:path'
 import crypto from 'node:crypto'
-import { createRequire } from 'node:module'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { build, normalizePath } from 'vite'
+import type {
+  PluginItem as BabelPlugin,
+  types as BabelTypes,
+} from '@babel/core'
+import browserslist from 'browserslist'
+import corejsPkg from 'core-js/package.json' with { type: 'json' }
 import MagicString from 'magic-string'
+import colors from 'picocolors'
+import { build, normalizePath } from 'vite'
 import type {
   BuildOptions,
   HtmlTagDescriptor,
@@ -11,13 +17,6 @@ import type {
   ResolvedConfig,
   Rollup,
 } from 'vite'
-import type {
-  PluginItem as BabelPlugin,
-  types as BabelTypes,
-} from '@babel/core'
-import colors from 'picocolors'
-import browserslist from 'browserslist'
-import type { Options } from './types'
 import {
   createModernChunkLegacyGuard,
   detectModernBrowserCode,
@@ -27,6 +26,7 @@ import {
   safari10NoModuleFix,
   systemJSInlineCode,
 } from './snippets'
+import type { Options } from './types'
 
 // lazy load babel since it's not used during dev
 let babel: Promise<typeof import('@babel/core')> | undefined
@@ -40,7 +40,7 @@ async function loadPolyfillPlugins(): Promise<BabelPlugin[]> {
       (await import('babel-plugin-polyfill-corejs3')).default,
       {
         method: 'usage-global',
-        version: _require('core-js/package.json').version,
+        version: corejsPkg.version,
         shippedProposals: true,
       },
     ],
@@ -140,7 +140,27 @@ function toAssetPathFromHtml(
 const legacyEnvVarMarker = `__VITE_IS_LEGACY__`
 const modernEnvVarMarker = `__VITE_IS_MODERN__`
 
-const _require = createRequire(import.meta.url)
+// Legacy Oxc minification requires coordinated support
+// between plugin-legacy and Vite core.
+const legacyOxcMinificationSupportedVersion = '8.1.4'
+
+function parseVersionCore(v: string): number[] {
+  return v
+    .split('-', 1)[0]
+    .split('.')
+    .map((part) => Number.parseInt(part, 10) || 0)
+}
+
+/** Minimal `>=` comparison for `major.minor.patch(-prerelease)?` version strings */
+function isVersionGte(version: string, minVersion: string): boolean {
+  const core = parseVersionCore(version)
+  const minCore = parseVersionCore(minVersion)
+  for (let i = 0; i < 3; i++) {
+    if (core[i] !== minCore[i]) return core[i] > minCore[i]
+  }
+  // a prerelease (e.g. `8.1.2-beta.0`) ranks lower than the corresponding release (`8.1.2`)
+  return !version.includes('-') || minVersion.includes('-')
+}
 
 const nonLeadingHashInFileNameRE = /[^/]+\[hash(?::\d+)?\]/
 const prefixedHashInFileNameRE = /\W?\[hash(?::\d+)?\]/
@@ -162,14 +182,48 @@ const modernTargetsEsbuild = [
 const modernTargetsBabel =
   'edge>=105, firefox>=106, chrome>=105, safari>=16.4, chromeAndroid>=105, iOS>=16.4'
 
+// Include versions with prefixed syntax such as IE 10 flexbox.
+const legacyCssFallbackTargets = [
+  'chrome4',
+  'edge12',
+  'firefox3.6',
+  'ie10',
+  'ios8.1',
+  'opera9',
+  'safari3.1',
+]
+
 const outputOptionsForLegacyChunks =
   new WeakSet<Rollup.NormalizedOutputOptions>()
+
+function resolveLegacyOutputMinify(
+  minify: BuildOptions['minify'],
+  supportsOxc: boolean | undefined,
+  target?: BuildOptions['target'],
+): Rollup.OutputOptions['minify'] {
+  const usesOxc = supportsOxc && (minify === 'oxc' || minify === true)
+  if (!usesOxc) return false
+  if (target === undefined || target === false) return true
+  return { compress: { target } }
+}
+
+function resolveLegacyBuildMinify(
+  minify: BuildOptions['minify'],
+  supportsOxc: boolean | undefined,
+): BuildOptions['minify'] {
+  const usesOxc = supportsOxc && (minify === 'oxc' || minify === true)
+  return usesOxc ? 'oxc' : minify ? 'terser' : false
+}
 
 function viteLegacyPlugin(options: Options = {}): Plugin[] {
   let config: ResolvedConfig
   let targets: Options['targets']
   const modernTargets: Options['modernTargets'] =
     options.modernTargets || modernTargetsBabel
+  const resolveLegacyTargets = (root: string) =>
+    options.targets ||
+    browserslistLoadConfig({ path: root }) ||
+    'last 2 versions and not dead, > 0.3%, Firefox ESR'
 
   const genLegacy = options.renderLegacyChunks !== false
   const genModern = options.renderModernChunks !== false
@@ -239,15 +293,6 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
           config.build = {}
         }
 
-        if (genLegacy && !config.build.cssTarget) {
-          // Hint for esbuild that we are targeting legacy browsers when minifying CSS.
-          // Full CSS compat table available at https://github.com/evanw/esbuild/blob/78e04680228cf989bdd7d471e02bbc2c8d345dc9/internal/compat/css_table.go
-          // But note that only the `HexRGBA` feature affects the minify outcome.
-          // HSL & rebeccapurple values will be minified away regardless the target.
-          // So targeting `chrome61` suffices to fix the compatibility issue.
-          config.build.cssTarget = 'chrome61'
-        }
-
         if (genLegacy) {
           // Vite's default target browsers are **not** the same.
           // See https://github.com/vitejs/vite/pull/10052#issuecomment-1242076461
@@ -264,6 +309,30 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
           config.build.target = browserslistToEsbuild(options.modernTargets)
         } else {
           config.build.target = modernTargetsEsbuild
+        }
+
+        if (genLegacy) {
+          // Apply the legacy browser targets to the CSS as it's shared by both builds.
+          const legacyTargets = resolveLegacyTargets(
+            path.resolve(config.root ?? ''),
+          )
+          const objectTargets =
+            typeof legacyTargets === 'object' && !Array.isArray(legacyTargets)
+          if (objectTargets) {
+            this.warn(
+              `plugin-legacy is using fallback CSS targets for object-form 'targets'. Pass a Browserslist string or array to the plugin's 'targets' option to choose legacy browsers.`,
+            )
+            config.build.cssTarget = legacyCssFallbackTargets
+          } else {
+            if (config.build.cssTarget !== undefined) {
+              this.warn(
+                `plugin-legacy overrode 'build.cssTarget'. Pass a Browserslist string or array to the plugin's 'targets' option to choose legacy browsers.`,
+              )
+            }
+            const { default: browserslistToEsbuild } =
+              await import('browserslist-to-esbuild')
+            config.build.cssTarget = browserslistToEsbuild(legacyTargets)
+          }
         }
       }
 
@@ -308,6 +377,7 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
     },
   }
 
+  let supportsLegacyOxcMinification: boolean | undefined
   const legacyGenerateBundlePlugin: Plugin = {
     name: 'vite:legacy-generate-polyfill-chunk',
     apply: 'build',
@@ -350,6 +420,7 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
           opts,
           true,
           genLegacy,
+          supportsLegacyOxcMinification,
         )
         return
       }
@@ -389,12 +460,16 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
           legacyPolyfills,
           bundle,
           facadeToLegacyPolyfillMap,
-          // force using terser for legacy polyfill minification, since esbuild
-          // isn't legacy-safe
+          // Legacy polyfill chunks may fallback to terser depending on
+          // configured minifier support.
           config.build,
           'iife',
           opts,
           options.externalSystemJS,
+          false,
+          supportsLegacyOxcMinification,
+          // Don't use newer syntax for legacy polyfill chunks
+          'es2015',
         )
       }
     },
@@ -416,6 +491,20 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
       }
       config = _config
 
+      const viteVersion = this.meta.viteVersion
+      supportsLegacyOxcMinification =
+        !!viteVersion &&
+        isVersionGte(viteVersion, legacyOxcMinificationSupportedVersion)
+
+      if (!supportsLegacyOxcMinification && config.build.minify === 'oxc') {
+        config.logger.warn(
+          colors.yellow(
+            `'oxc' minifier is not supported for legacy chunks by Vite version ${viteVersion}. ` +
+              `Please upgrade to Vite version ${legacyOxcMinificationSupportedVersion} or later.`,
+          ),
+        )
+      }
+
       if (isDebug) {
         console.log(`[@vitejs/plugin-legacy] modernTargets:`, modernTargets)
       }
@@ -424,10 +513,7 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
         return
       }
 
-      targets =
-        options.targets ||
-        browserslistLoadConfig({ path: config.root }) ||
-        'last 2 versions and not dead, > 0.3%, Firefox ESR'
+      targets = resolveLegacyTargets(config.root)
       if (isDebug) {
         console.log(`[@vitejs/plugin-legacy] targets:`, targets)
       }
@@ -474,7 +560,12 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
           format: 'esm',
           entryFileNames: getLegacyOutputFileName(options.entryFileNames),
           chunkFileNames: getLegacyOutputFileName(options.chunkFileNames),
-          minify: false, // minify with terser instead
+          minify: resolveLegacyOutputMinify(
+            config.build.minify,
+            supportsLegacyOxcMinification,
+            // Don't use newer syntax for legacy chunks
+            'es2015',
+          ),
         }
       }
 
@@ -556,7 +647,11 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
           }
         }
 
-        if (config.build.sourcemap) {
+        if (!ms.hasChanged()) {
+          return null
+        }
+
+        if (this.environment.config.build.sourcemap) {
           return {
             code: ms.toString(),
             map: ms.generateMap({ hires: 'boundary' }),
@@ -578,7 +673,7 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
         options.polyfills !== false && !Array.isArray(options.polyfills)
 
       // transform the legacy chunk with @babel/preset-env
-      const sourceMaps = !!config.build.sourcemap
+      const sourceMaps = !!this.environment.config.build.sourcemap
       const babel = await loadBabel()
 
       // need to transform into systemjs separately from other plugins
@@ -657,7 +752,7 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
         // The legacy bundle is built first, and its index.html isn't actually emitted if
         // modern bundle will be generated. Here we simply record its corresponding legacy chunk.
         facadeToLegacyChunkMap.set(chunk.facadeModuleId, chunk.fileName)
-        if (config.build.chunkImportMap) {
+        if (config.environments.client.build.chunkImportMap) {
           facadeToLegacyImportMap.set(
             chunk.facadeModuleId,
             bundle![getImportMapFilename(config)]! as Rollup.OutputAsset,
@@ -707,16 +802,16 @@ function viteLegacyPlugin(options: Options = {}): Plugin[] {
       }
 
       // 2. inject importmaps
-      if (config.build.chunkImportMap) {
+      if (config.environments.client.build.chunkImportMap) {
         const importMap = facadeToLegacyImportMap.get(chunk.facadeModuleId)!
         const decoder = new TextDecoder()
         tags.push({
           tag: 'script',
           attrs: { type: 'systemjs-importmap' },
-          children:
-            typeof importMap.source === 'string'
-              ? importMap.source
-              : decoder.decode(importMap.source),
+          children: (typeof importMap.source === 'string'
+            ? importMap.source
+            : decoder.decode(importMap.source)
+          ).replaceAll('<', '\\u003c'),
           injectTo: 'head',
         })
       }
@@ -884,9 +979,15 @@ async function buildPolyfillChunk(
   rollupOutputOptions: Rollup.NormalizedOutputOptions,
   excludeSystemJS?: boolean,
   prependModenChunkLegacyGuard?: boolean,
+  supportsLegacyOxcMinification?: boolean,
+  overrideMinifyCompressTarget?: BuildOptions['target'],
 ) {
-  let { minify, assetsDir, sourcemap } = buildOptions
-  minify = minify ? 'terser' : false
+  const { assetsDir, sourcemap, target } = buildOptions
+  const minifyCompressTarget = overrideMinifyCompressTarget ?? target
+  const minify = resolveLegacyBuildMinify(
+    buildOptions.minify,
+    supportsLegacyOxcMinification,
+  )
   const res = await build({
     mode,
     // so that everything is resolved from here
@@ -911,6 +1012,11 @@ async function buildPolyfillChunk(
           hashCharacters: rollupOutputOptions.hashCharacters,
           entryFileNames: rollupOutputOptions.entryFileNames,
           sourcemapBaseUrl: rollupOutputOptions.sourcemapBaseUrl,
+          minify: resolveLegacyOutputMinify(
+            buildOptions.minify,
+            supportsLegacyOxcMinification,
+            minifyCompressTarget,
+          ),
         },
       },
     },

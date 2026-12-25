@@ -1,5 +1,7 @@
-import { readFileSync } from 'node:fs'
 import { builtinModules } from 'node:module'
+import { parse as parseWithBabel } from '@babel/parser'
+import { walk } from 'estree-walker'
+import MagicString from 'magic-string'
 import { defineConfig } from 'rolldown'
 import type {
   OutputChunk,
@@ -7,21 +9,15 @@ import type {
   PluginContext,
   RenderedChunk,
 } from 'rolldown'
-import type { ESTree } from 'rolldown/utils'
-import { parseAst } from 'rolldown/parseAst'
 import { dts } from 'rolldown-plugin-dts'
-import { parse as parseWithBabel } from '@babel/parser'
-import { walk } from 'estree-walker'
-import MagicString from 'magic-string'
+import { parseAst } from 'rolldown/parseAst'
+import type { ESTree } from 'rolldown/utils'
+import pkg from './package.json' with { type: 'json' }
 
 type Directive = ESTree.Directive
 type ModuleExportName = ESTree.ModuleExportName
 type Program = ESTree.Program
 type Statement = ESTree.Statement
-
-const pkg = JSON.parse(
-  readFileSync(new URL('./package.json', import.meta.url)).toString(),
-)
 
 const external = [
   /^node:*/,
@@ -48,6 +44,7 @@ export default defineConfig({
   },
   external,
   plugins: [
+    esmifyPostcssLoadConfigDts(),
     patchTypes(),
     addNodePrefix(),
     dts({
@@ -60,7 +57,7 @@ export default defineConfig({
           'vite/module-runner': ['./src/module-runner'],
         },
       },
-      emitDtsOnly: true,
+      dtsOnly: true,
     }),
   ],
 })
@@ -77,50 +74,54 @@ const identifierWithTrailingDollarRE = /\b(\w+)\$\d+\b/g
  */
 const identifierReplacements: Record<string, Record<string, string>> = {
   'vite/module-runner': {
-    FetchResult$1: 'moduleRunner_FetchResult',
+    FetchResult: 'moduleRunner_FetchResult',
   },
   rolldown: {
-    Plugin$1: 'Rolldown.Plugin',
-    TransformResult$1: 'Rolldown.TransformResult',
+    Plugin: 'Rolldown.Plugin',
+    TransformResult: 'Rolldown.TransformResult',
   },
   'rolldown/utils': {
-    TransformOptions$1: 'rolldown_utils_TransformOptions',
-    TransformResult$2: 'rolldown_utils_TransformResult',
+    TransformOptions: 'rolldown_utils_TransformOptions',
+    TransformResult: 'rolldown_utils_TransformResult',
+    ESTree: 'rolldown_utils_ESTree',
   },
   'node:http': {
-    Server$1: 'http.Server',
-    IncomingMessage$1: 'http.IncomingMessage',
+    Server: 'http.Server',
+    IncomingMessage: 'http.IncomingMessage',
   },
   'node:https': {
-    Server$2: 'HttpsServer',
-    ServerOptions$2: 'HttpsServerOptions',
+    Server: 'HttpsServer',
+    ServerOptions: 'HttpsServerOptions',
   },
   'node:url': {
-    URL$1: 'url_URL',
+    URL: 'url_URL',
   },
   '#types/hmrPayload': {
-    CustomPayload$1: 'hmrPayload_CustomPayload',
-    HotPayload$1: 'hmrPayload_HotPayload',
+    CustomPayload: 'hmrPayload_CustomPayload',
+    HotPayload: 'hmrPayload_HotPayload',
   },
   '#types/customEvent': {
-    InferCustomEventPayload$1: 'hmrPayload_InferCustomEventPayload',
+    InferCustomEventPayload: 'hmrPayload_InferCustomEventPayload',
   },
   '#types/internal/esbuildOptions': {
-    EsbuildTransformOptions$1: 'esbuildOptions_EsbuildTransformOptions',
+    EsbuildTransformOptions: 'esbuildOptions_EsbuildTransformOptions',
   },
   '#types/internal/lightningcssOptions': {
-    LightningCSSOptions$1: 'lightningcssOptions_LightningCSSOptions',
+    LightningCSSOptions: 'lightningcssOptions_LightningCSSOptions',
+  },
+  postcss: {
+    Plugin: 'PostCSS.Plugin',
   },
 }
 
 const ignoreConfusingTypeNames = [
   // type names that are declared
-  'MinimalPluginContext$1',
-  'ServerOptions$1',
-  'ServerOptions$3',
+  'MinimalPluginContext',
+  'ServerOptions',
+  'WebSocketServer',
   // temporary variables for types
-  'parseAst$1',
-  'parseAstAsync$1',
+  'parseAst',
+  'parseAstAsync',
 ]
 
 /**
@@ -283,17 +284,20 @@ function replaceConfusingTypeNames(
       }
 
       const replacements = identifierReplacements[modName]
-      for (const id in replacements) {
+      for (const name in replacements) {
+        const id = imp
+          .flatMap((i) => i.locals.filter((_, j) => i.bindings[j] === name))
+          .find((local) => local !== name)
         // Validate that `identifierReplacements` is not outdated if there's no match
-        if (!imp.some((i) => i.locals.includes(id))) {
+        if (!id) {
           this.warn(
-            `${chunk.fileName} does not import "${id}" from "${modName}" for replacement`,
+            `${chunk.fileName} does not import "${name}" from "${modName}" for replacement`,
           )
           process.exitCode = 1
           continue
         }
 
-        const betterId = replacements[id]
+        const betterId = replacements[name]
         const regexEscapedId = escapeRegex(id)
         // If the better id accesses a namespace, the existing `Foo as Foo$1`
         // named import cannot be replaced with `Foo as Namespace.Foo`, so we
@@ -312,14 +316,13 @@ function replaceConfusingTypeNames(
     }
   }
 
-  const identifiers = unique(
-    Array.from(
-      chunk.code.matchAll(identifierWithTrailingDollarRE),
-      (m) => m[0],
-    ),
+  const matches = Array.from(
+    chunk.code.matchAll(identifierWithTrailingDollarRE),
   )
-  const unreplacedIds = identifiers.filter(
-    (id) => !ignoreConfusingTypeNames.includes(id),
+  const unreplacedIds = unique(
+    matches
+      .filter((m) => !ignoreConfusingTypeNames.includes(m[1]))
+      .map((m) => m[0]),
   )
   if (unreplacedIds.length) {
     const unreplacedStr = unreplacedIds.map((id) => `\n- ${id}`).join('')
@@ -331,7 +334,7 @@ function replaceConfusingTypeNames(
 
   if (!isInternalEntry) {
     const notUsedConfusingTypeNames = ignoreConfusingTypeNames.filter(
-      (id) => !identifiers.includes(id),
+      (name) => !matches.some((m) => m[1] === name),
     )
     // Validate that `identifierReplacements` is not outdated if there's no match
     if (notUsedConfusingTypeNames.length) {
@@ -417,7 +420,51 @@ function escapeRegex(str: string): string {
 }
 
 function unique<T>(arr: T[]): T[] {
-  return Array.from(new Set(arr))
+  return [...new Set(arr)]
+}
+
+const postcssLoadConfigDeepImport =
+  "import Processor from 'postcss/lib/processor'"
+const postcssLoadConfigNamespaceRE =
+  /declare namespace postcssrc \{([\s\S]*?)\n\}\s*\nexport = postcssrc/
+
+/**
+ * `postcss-load-config` declares its types with CommonJS `export =` syntax,
+ * which `rolldown-plugin-dts` cannot re-export named types from, and reaches
+ * `Processor` through the deep `postcss/lib/processor` import, whose `export =`
+ * declarations cannot be bundled either. Rewrite its dts to plain ESM: redirect
+ * the deep import to the `postcss` package entry (an external dependency),
+ * hoist the namespace members to top-level named exports, and replace
+ * `export = postcssrc` with `export default postcssrc`. This lets `Config` be
+ * re-exported (as `PostcssUserConfig`) while everything unused is tree-shaken.
+ */
+function esmifyPostcssLoadConfigDts(): Plugin {
+  return {
+    name: 'esmify-postcss-load-config-dts',
+    transform: {
+      filter: { id: /postcss-load-config[\\/].*\.d\.ts$/ },
+      handler(code, id) {
+        if (
+          !code.includes(postcssLoadConfigDeepImport) ||
+          !postcssLoadConfigNamespaceRE.test(code)
+        ) {
+          this.error(
+            `The shape of the postcss-load-config dts changed and this plugin needs to be updated: ${id}`,
+          )
+        }
+        return code
+          .replace(
+            postcssLoadConfigDeepImport,
+            "import type { Processor } from 'postcss'",
+          )
+          .replace(
+            postcssLoadConfigNamespaceRE,
+            (_, body) => `${body}\nexport default postcssrc`,
+          )
+          .replace(/\bpostcssrc\.(\w+)/g, '$1')
+      },
+    },
+  }
 }
 
 function addNodePrefix(): Plugin {
